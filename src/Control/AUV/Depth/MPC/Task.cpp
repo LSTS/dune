@@ -29,7 +29,9 @@
 
 // ISO C++ 98 headers.
 #include <cmath>
+#include <map>
 #include <stdexcept>
+#include <string>
 
 // DUNE headers.
 #include <DUNE/DUNE.hpp>
@@ -48,7 +50,10 @@ namespace Control
       //! Depth controller: linear model predictive control at pitch
       //! reference level, with a Kalman filter that estimates the trim
       //! (buoyancy) and a pitch offset. The depth reference is held along
-      //! the horizon (no preview).
+      //! the horizon, unless "Plan Preview" is enabled: then, while a Goto of
+      //! the plan runs, the controller sees the depth of the next maneuver
+      //! from the time the Goto is due to end, and starts the change of
+      //! depth before it.
       //!
       //! The task turns the depth reference into a pitch reference; the
       //! autopilot (Control.AUV.Attitude with "External Depth Controller"
@@ -73,6 +78,10 @@ namespace Control
         {
           //! Controller parameters.
           MPC::Arguments ctl;
+          //! Preview the depth of the next maneuver of the plan.
+          bool preview;
+          //! Entity label of the plan engine.
+          std::string engine_label;
           //! Log controller parcels.
           bool log_parcels;
           //! Nominal time step.
@@ -101,6 +110,18 @@ namespace Control
           IMC::ControlParcel m_parcel;
           //! True until the first parameter update.
           bool m_first;
+          //! Plan of the preview: identifier, depth of each maneuver (when
+          //! it is a depth) and the maneuver that follows each one.
+          std::string m_plan_id;
+          std::map<std::string, double> m_man_depth;
+          std::map<std::string, std::string> m_man_next;
+          //! Current maneuver of the plan, and whether it is a Goto.
+          std::string m_man_id;
+          bool m_man_goto;
+          //! Time the current maneuver is due to end (s, < 0 unknown).
+          double m_man_end;
+          //! Entity of the plan engine.
+          unsigned m_engine_eid;
           //! Task arguments.
           Arguments m_args;
 
@@ -111,7 +132,10 @@ namespace Control
             m_zref(0.0),
             m_running(false),
             m_scope_ref(0),
-            m_first(true)
+            m_first(true),
+            m_man_goto(false),
+            m_man_end(-1.0),
+            m_engine_eid(DUNE_IMC_CONST_UNK_EID)
           {
             paramActive(Tasks::Parameter::SCOPE_MANEUVER, Tasks::Parameter::VISIBILITY_USER, false);
 
@@ -282,6 +306,16 @@ namespace Control
             .description("Iteration budget of one optimisation. When it is not enough, the "
                          "previous plan is followed for one more solve period");
 
+            param("Plan Preview", m_args.preview)
+            .defaultValue("false")
+            .description("While a Goto of the plan runs, predict with the depth of the next "
+                         "maneuver from the time the Goto is due to end, so that the change of "
+                         "depth starts before it");
+
+            param("Plan Engine Entity Label", m_args.engine_label)
+            .defaultValue("Plan Engine")
+            .description("Entity label of the plan engine, which dispatches the plan that starts");
+
             param("Log PID Parcels", m_args.log_parcels)
             .defaultValue("true")
             .description("Log the pitch reference target of the last optimisation (p), the pitch "
@@ -298,6 +332,9 @@ namespace Control
             bind<IMC::ControlLoops>(this);
             bind<IMC::DesiredZ>(this);
             bind<IMC::EstimatedState>(this);
+            bind<IMC::ManeuverControlState>(this);
+            bind<IMC::PlanControlState>(this);
+            bind<IMC::PlanSpecification>(this);
           }
 
           void
@@ -317,6 +354,19 @@ namespace Control
               throw std::runtime_error(DTR("invalid model or controller parameters"));
 
             debug("%u models computed in %0.2f s", m_ctl.getModelCount(), Clock::get() - start);
+          }
+
+          void
+          onEntityResolution(void)
+          {
+            try
+            {
+              m_engine_eid = resolveEntity(m_args.engine_label);
+            }
+            catch (...)
+            {
+              m_engine_eid = DUNE_IMC_CONST_UNK_EID;
+            }
           }
 
           void
@@ -363,6 +413,135 @@ namespace Control
               stop();
           }
 
+          //! Depth of a maneuver, when it holds one depth.
+          //! @param[in] man maneuver.
+          //! @param[out] depth depth (m).
+          //! @return true if the maneuver holds one depth.
+          static bool
+          maneuverDepth(const IMC::Message* man, double& depth)
+          {
+            float z = 0.0f;
+            uint8_t units = IMC::Z_NONE;
+
+            switch (man->getId())
+            {
+              case DUNE_IMC_GOTO:
+                z = static_cast<const IMC::Goto*>(man)->z;
+                units = static_cast<const IMC::Goto*>(man)->z_units;
+                break;
+              case DUNE_IMC_LOITER:
+                z = static_cast<const IMC::Loiter*>(man)->z;
+                units = static_cast<const IMC::Loiter*>(man)->z_units;
+                break;
+              case DUNE_IMC_STATIONKEEPING:
+                z = static_cast<const IMC::StationKeeping*>(man)->z;
+                units = static_cast<const IMC::StationKeeping*>(man)->z_units;
+                break;
+              case DUNE_IMC_ROWS:
+                z = static_cast<const IMC::Rows*>(man)->z;
+                units = static_cast<const IMC::Rows*>(man)->z_units;
+                break;
+              case DUNE_IMC_ROWSCOVERAGE:
+                z = static_cast<const IMC::RowsCoverage*>(man)->z;
+                units = static_cast<const IMC::RowsCoverage*>(man)->z_units;
+                break;
+              case DUNE_IMC_COMPASSCALIBRATION:
+                z = static_cast<const IMC::CompassCalibration*>(man)->z;
+                units = static_cast<const IMC::CompassCalibration*>(man)->z_units;
+                break;
+              default:
+                return false;
+            }
+
+            depth = z;
+            return units == IMC::Z_DEPTH;
+          }
+
+          //! Keep the depths and the order of the maneuvers of a plan
+          //! that starts. The plan engine dispatches it; its source may be
+          //! the system that sent the plan.
+          void
+          consume(const IMC::PlanSpecification* msg)
+          {
+            if (msg->getSourceEntity() != m_engine_eid)
+              return;
+
+            m_plan_id = msg->plan_id;
+            m_man_depth.clear();
+            m_man_next.clear();
+
+            IMC::MessageList<IMC::PlanManeuver>::const_iterator m = msg->maneuvers.begin();
+            for (; m != msg->maneuvers.end(); ++m)
+            {
+              double depth = 0.0;
+              if (!(*m)->data.isNull() && maneuverDepth((*m)->data.get(), depth))
+                m_man_depth[(*m)->maneuver_id] = depth;
+            }
+
+            // The first transition out of each maneuver.
+            IMC::MessageList<IMC::PlanTransition>::const_iterator t = msg->transitions.begin();
+            for (; t != msg->transitions.end(); ++t)
+            {
+              if (m_man_next.find((*t)->source_man) == m_man_next.end())
+                m_man_next[(*t)->source_man] = (*t)->dest_man;
+            }
+          }
+
+          void
+          consume(const IMC::PlanControlState* msg)
+          {
+            if (msg->getSource() != getSystemId())
+              return;
+
+            const bool running = (msg->state == IMC::PlanControlState::PCS_EXECUTING) && (msg->plan_id == m_plan_id);
+            const std::string id = running ? msg->man_id : std::string();
+            if (id != m_man_id)
+              m_man_end = -1.0;
+
+            m_man_id = id;
+            m_man_goto = running && (msg->man_type == DUNE_IMC_GOTO);
+          }
+
+          //! Time the maneuver is due to end, from its progress.
+          void
+          consume(const IMC::ManeuverControlState* msg)
+          {
+            if (msg->getSource() != getSystemId())
+              return;
+
+            if (msg->state == IMC::ManeuverControlState::MCS_EXECUTING && msg->eta != 0xFFFF)
+              m_man_end = msg->getTimeStamp() + msg->eta;
+            else
+              m_man_end = -1.0;
+          }
+
+          //! Preview the depth of the next maneuver while a Goto runs.
+          void
+          updatePreview(double now)
+          {
+            if (!m_args.preview || !m_man_goto || m_man_end < 0.0)
+            {
+              m_ctl.clearPreview();
+              return;
+            }
+
+            std::map<std::string, std::string>::const_iterator n = m_man_next.find(m_man_id);
+            if (n == m_man_next.end())
+            {
+              m_ctl.clearPreview();
+              return;
+            }
+
+            std::map<std::string, double>::const_iterator d = m_man_depth.find(n->second);
+            if (d == m_man_depth.end())
+            {
+              m_ctl.clearPreview();
+              return;
+            }
+
+            m_ctl.setPreview(m_man_end - now, d->second);
+          }
+
           //! Run the controller while the task is active, the depth loop is
           //! enabled and the vertical reference is a depth.
           void
@@ -389,6 +568,7 @@ namespace Control
               setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_ACTIVE);
             }
 
+            updatePreview(msg->getTimeStamp());
             m_pitch.value = m_ctl.step(m_zref, msg->depth, msg->theta, msg->u);
             dispatch(m_pitch);
 

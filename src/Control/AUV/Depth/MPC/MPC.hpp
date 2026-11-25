@@ -69,7 +69,12 @@ namespace Control
         //! Controller: every solve period, blocked moves of the pitch
         //! reference (plus two slack variables) minimise
         //!
-        //!   sum qz (z_k - z_ref)^2 + qv zd_k^2 + rd du^2 + slack penalties
+        //!   sum qz (z_k - r_k)^2 + qv (zd_k - r'_k)^2 + rd du^2 + slack penalties
+        //!
+        //! where r_k is the depth reference along the horizon: held at the
+        //! current value, or, with a preview (setPreview()), switching to the
+        //! next depth when it is due. r'_k is its rate, limited so that a
+        //! step of the reference is not a demand of depth rate.
         //!
         //! subject to |r| <= maximum pitch, |du| <= move limit and the soft
         //! constraints minimum depth <= z_k <= depth limit. The pitch
@@ -167,7 +172,10 @@ namespace Control
             m_fallback(false),
             m_solves(0),
             m_solves_admm(0),
-            m_budget_hits(0)
+            m_budget_hits(0),
+            m_pv(false),
+            m_pv_delay(0.0),
+            m_pv_depth(0.0)
           {
             for (unsigned i = 0; i < c_ne; ++i)
               m_xh[i] = 0.0;
@@ -271,6 +279,8 @@ namespace Control
             m_z0.assign(m_nz, 0.0);
             m_free_z.assign(m_np, 0.0);
             m_free_v.assign(m_np, 0.0);
+            m_ref_z.assign(m_np, 0.0);
+            m_ref_v.assign(m_np, 0.0);
             m_g.assign(m_nm, 0.0);
             m_du.assign(m_nm, 0.0);
             m_plan.assign(m_nm, 0.0);
@@ -294,6 +304,26 @@ namespace Control
           activate(double depth, double rate, double theta)
           {
             restart(depth, rate, theta);
+          }
+
+          //! Preview the depth reference: from the given time on, the
+          //! reference is the given depth. Used by the next optimisations
+          //! until cleared.
+          //! @param[in] delay time until the reference switches (s).
+          //! @param[in] depth depth reference after the switch (m).
+          void
+          setPreview(double delay, double depth)
+          {
+            m_pv_delay = std::max(delay, 0.0);
+            m_pv_depth = depth;
+            m_pv = true;
+          }
+
+          //! Hold the depth reference along the horizon (no preview).
+          void
+          clearPreview(void)
+          {
+            m_pv = false;
           }
 
           //! Compute the pitch reference. To be called at the control period.
@@ -1009,8 +1039,18 @@ namespace Control
               m_z0[c_nx + i] = m_buf[i];
             m_z0[nz - 1] = m_ref;
 
-            // Depth and depth rate without moves. The depth reference is
-            // held along the horizon, so the rate reference is zero.
+            // Depth reference along the horizon and its rate.
+            const double ts = m_args.solve_period;
+            double r_prev = zref;
+            for (unsigned k = 0; k < np; ++k)
+            {
+              const bool next = m_pv && static_cast<double>(k + 1) * ts >= m_pv_delay;
+              m_ref_z[k] = next ? m_pv_depth : zref;
+              m_ref_v[k] = Solver::trim((m_ref_z[k] - r_prev) / ts, -c_max_ref_rate, c_max_ref_rate);
+              r_prev = m_ref_z[k];
+            }
+
+            // Depth and depth rate without moves.
             for (unsigned k = 0; k < np; ++k)
             {
               double sz = 0.0;
@@ -1033,8 +1073,8 @@ namespace Control
               double sv = 0.0;
               for (unsigned k = 0; k < np; ++k)
               {
-                sz += md.suz(k, i) * (m_free_z[k] - zref);
-                sv += md.suv(k, i) * m_free_v[k];
+                sz += md.suz(k, i) * (m_free_z[k] - m_ref_z[k]);
+                sv += md.suv(k, i) * (m_free_v[k] - m_ref_v[k]);
               }
               m_g[i] = m_args.depth_weight * sz + m_args.rate_weight * sv;
             }
@@ -1141,6 +1181,8 @@ namespace Control
           static constexpr double c_big = 1e6;
           //! Minimum depth, soft constraint (m).
           static constexpr double c_min_depth = 0.0;
+          //! Largest rate of the depth reference along the horizon (m/s).
+          static constexpr double c_max_ref_rate = 0.3;
 
           //! Parameters.
           Arguments m_args;
@@ -1195,6 +1237,12 @@ namespace Control
           unsigned m_budget_hits;
           //! Last plan (moves).
           std::vector<double> m_plan;
+          //! Preview of the depth reference: enabled, time until the switch (s), next depth (m).
+          bool m_pv;
+          double m_pv_delay;
+          double m_pv_depth;
+          //! Depth reference along the horizon and its rate.
+          std::vector<double> m_ref_z, m_ref_v;
           //! Work vectors.
           std::vector<double> m_z0, m_free_z, m_free_v, m_g, m_du, m_q, m_lb, m_ub;
           //! QP solver.
