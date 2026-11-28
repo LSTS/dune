@@ -535,6 +535,39 @@ namespace Control
             m_linear = enabled;
           }
 
+          //! True if the next step() solves.
+          bool
+          isSolveDue(void) const
+          {
+            return m_count == 0;
+          }
+
+          //! Take over from another controller at a solve boundary: its
+          //! estimates, its pitch reference and the most recent values of
+          //! its delay register.
+          //! @param[in] other running controller.
+          void
+          adopt(const MPC& other)
+          {
+            for (unsigned i = 0; i < c_ne; ++i)
+              m_xh[i] = other.m_xh[i];
+
+            for (unsigned i = 0; i < m_nd; ++i)
+            {
+              const long j = static_cast<long>(other.m_nd) - static_cast<long>(m_nd) + static_cast<long>(i);
+              if (j >= 0)
+                m_buf[i] = other.m_buf[static_cast<size_t>(j)];
+              else
+                m_buf[i] = (other.m_nd > 0) ? other.m_buf[0] : other.m_ref;
+            }
+
+            std::fill(m_plan.begin(), m_plan.end(), 0.0);
+            m_ref = other.m_ref;
+            m_ref_start = other.m_ref_start;
+            m_ref_target = other.m_ref_target;
+            m_count = other.m_count;
+          }
+
         private:
           //! States of the pitch and heave model: z, zd, theta, q.
           static const unsigned c_nx = 4;

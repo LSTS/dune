@@ -94,7 +94,15 @@ namespace Control
       //! "Calibration -- Minimum Gain Margin" on fitted models whose pitch
       //! loop response time covers both estimates, widened by
       //! "Calibration -- Certificate Range", and with "Calibration -- Extra
-      //! Fin Delay".
+      //! Fin Delay". When it passes, the rebuilt controller replaces the
+      //! current one at the start of a solve period with the depth within
+      //! 0.5 m of its reference, taking over its estimates and its pitch
+      //! reference, and the entity state is "calibrated"; its model and
+      //! weights are reported (IMC EntityParameters). The calibrated
+      //! controller stays until the next calibration, a restart of the
+      //! task, or a change of its parameters (which apply on top of the
+      //! calibrated values). When the certificate fails or the test is
+      //! aborted, the current controller is kept.
       //!
       //! @author João Bogas
       namespace MPC
@@ -165,7 +173,9 @@ namespace Control
           //! Square wave on.
           TP_RUNNING,
           //! Fitting.
-          TP_FITTING
+          TP_FITTING,
+          //! Certified controller waiting to replace the current one.
+          TP_APPLYING
         };
 
         //! Window of the fin saturation check (s).
@@ -232,6 +242,8 @@ namespace Control
           bool m_fin_valid;
           //! Calibration thread.
           Calibration* m_cal;
+          //! Certified controller waiting to replace the current one.
+          MPC* m_next;
           //! Yaw rate over the last second.
           std::vector<double> m_yaw_rate;
           unsigned m_yaw_index;
@@ -258,6 +270,7 @@ namespace Control
             m_fin(0.0),
             m_fin_valid(false),
             m_cal(NULL),
+            m_next(NULL),
             m_yaw_index(0),
             m_yaw_sum(0.0)
           {
@@ -643,6 +656,9 @@ namespace Control
               delete m_cal;
               m_cal = NULL;
             }
+
+            delete m_next;
+            m_next = NULL;
           }
 
           void
@@ -890,6 +906,9 @@ namespace Control
               reportState();
             }
 
+            if (m_test == TP_APPLYING && m_ctl.isSolveDue() && std::fabs(msg->depth - m_zref) < c_test_settled)
+              apply();
+
             updatePreview(msg->getTimeStamp());
             m_pitch.value = m_ctl.step(m_zref, msg->depth, msg->theta, msg->u);
             m_pitch.value = test(msg, m_pitch.value);
@@ -913,7 +932,7 @@ namespace Control
           double
           test(const IMC::EstimatedState* msg, double pitch)
           {
-            if (m_test == TP_NONE || m_test == TP_FITTING)
+            if (m_test == TP_NONE || m_test == TP_FITTING || m_test == TP_APPLYING)
               return pitch;
 
             const double error = std::fabs(msg->depth - m_zref);
@@ -1049,11 +1068,13 @@ namespace Control
 
             m_cal->join();
             const Calibration::Output out = m_cal->getOutput();
+            MPC* next = m_cal->releaseController();
             delete m_cal;
             m_cal = NULL;
 
             if (!out.valid)
             {
+              delete next;
               endTest(out.reason.c_str());
               return;
             }
@@ -1078,8 +1099,58 @@ namespace Control
                 c.passed ? DTR("passed") : DTR("failed"), c.low, c.high, static_cast<unsigned>(c.points.size()),
                 c_cert_points, c.rho_delay);
 
+            if (next == NULL)
+            {
+              endTest(out.reason.empty() ? DTR("certificate failed, current controller kept") : out.reason.c_str());
+              return;
+            }
+
+            m_next = next;
+            m_test = TP_APPLYING;
+
+            // Not commanding pitch: nothing to wait for.
+            if (!m_running)
+              apply();
+          }
+
+          //! Replace the controller by the certified one.
+          void
+          apply(void)
+          {
+            m_next->adopt(m_ctl);
+            std::swap(m_ctl, *m_next);
+            delete m_next;
+            m_next = NULL;
+            m_args.ctl = m_ctl.getArguments();
             m_test = TP_NONE;
-            reportState();
+
+            const MPC::Arguments& a = m_args.ctl;
+            inf(DTR("calibrated controller applied: pitch damping %.4f, restoring stiffness %.4f, fin gain %.4f, "
+                    "delay %.2f s"), a.pitch_damping, a.pitch_stiffness, a.pitch_fin_gain, a.pitch_delay);
+
+            IMC::EntityParameters ep;
+            ep.name = getEntityLabel();
+            addParameter(ep, "Pitch Damping", a.pitch_damping);
+            addParameter(ep, "Pitch Restoring Stiffness", a.pitch_stiffness);
+            addParameter(ep, "Pitch Fin Gain", a.pitch_fin_gain);
+            addParameter(ep, "Pitch Loop Delay", a.pitch_delay);
+            addParameter(ep, "Depth Rate Weight", a.rate_weight);
+            addParameter(ep, "Move Weight", a.move_weight);
+            addParameter(ep, "Trim Estimator Time Constant", a.trim_time);
+            addParameter(ep, "Pitch Offset Estimator Time Constant", a.offset_time);
+            dispatch(ep);
+
+            setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_CALIBRATED);
+          }
+
+          //! Add a parameter to a report.
+          static void
+          addParameter(IMC::EntityParameters& ep, const char* name, double value)
+          {
+            IMC::EntityParameter p;
+            p.name = name;
+            p.value = String::str("%.6g", value);
+            ep.params.push_back(p);
           }
 
           //! End a calibration without a result.

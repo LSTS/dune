@@ -52,8 +52,9 @@ namespace Control
         //! thread: fit of the pitch model and of the second-order step
         //! response, controller rebuilt from the fitted model with the
         //! tuning rule (Tuning), and its certificate (Certificate) at the
-        //! mean speed of the test. The inputs are copied at construction
-        //! and the result is read once the thread is dead.
+        //! mean speed of the test; when it passes, the rebuilt controller
+        //! with its whole speed schedule. The inputs are copied at
+        //! construction and the result is read once the thread is dead.
         class Calibration: public DUNE::Concurrency::Thread
         {
         public:
@@ -111,7 +112,8 @@ namespace Control
           };
 
           Calibration(const Input& in):
-            m_in(in)
+            m_in(in),
+            m_ctl(NULL)
           {
             m_out.valid = false;
             m_out.speed = 0.0;
@@ -121,11 +123,26 @@ namespace Control
             m_out.cert.passed = false;
           }
 
+          ~Calibration(void)
+          {
+            delete m_ctl;
+          }
+
           //! Result, once the thread is dead.
           const Output&
           getOutput(void) const
           {
             return m_out;
+          }
+
+          //! Rebuilt controller when the certificate passed (NULL
+          //! otherwise), once the thread is dead. The caller takes it.
+          MPC*
+          releaseController(void)
+          {
+            MPC* ctl = m_ctl;
+            m_ctl = NULL;
+            return ctl;
           }
 
         protected:
@@ -142,6 +159,8 @@ namespace Control
           Input m_in;
           //! Result.
           Output m_out;
+          //! Rebuilt controller.
+          MPC* m_ctl;
 
           void
           compute(void)
@@ -208,6 +227,18 @@ namespace Control
             m_out.cert = Certificate::certify(ctl, pm, m_in.pitch_loop, m_out.speed, m_out.t63, m_out.step.t63,
                                               m_in.widen, m_in.points, m_in.min_margin, m_in.extra_delay);
             m_out.valid = true;
+
+            if (!m_out.cert.passed)
+              return;
+
+            m_ctl = new MPC;
+            if (!m_ctl->setup(m_out.args, false))
+            {
+              delete m_ctl;
+              m_ctl = NULL;
+              m_out.cert.passed = false;
+              m_out.reason = DTR("rebuilt controller is not valid");
+            }
           }
         };
       }
