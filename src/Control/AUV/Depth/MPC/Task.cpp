@@ -38,6 +38,7 @@
 
 // Local headers.
 #include "MPC.hpp"
+#include "Identification.hpp"
 
 using DUNE_NAMESPACES;
 
@@ -70,9 +71,50 @@ namespace Control
       //! parameters change, which takes a few milliseconds per speed on a
       //! desktop computer.
       //!
+      //! Pitch loop test ("Calibration -- Enabled"): on an IMC Calibration
+      //! message addressed to this entity (e.g. from a calibration maneuver),
+      //! the controller waits until it holds a depth steadily (deeper than
+      //! the minimum depth, within 0.5 m of the reference for the settling
+      //! time, at speed, not turning) and then adds a square wave to its
+      //! pitch reference for the duration of the test, with the depth loop
+      //! closed. The test is aborted when the depth error, a change of the
+      //! depth reference, a turn, a low speed or the saturation of the fin
+      //! command of the pitch controller goes past its limit, or when the
+      //! depth control stops. The entity state is "calibrating" from the
+      //! request to the end of the test.
+      //!
       //! @author João Bogas
       namespace MPC
       {
+        //! Pitch loop test parameters.
+        struct TestArguments
+        {
+          //! Accept test requests.
+          bool enabled;
+          //! Amplitude of the square wave (rad).
+          double amplitude;
+          //! Half period of the square wave (s).
+          double half_period;
+          //! Duration of the test (s).
+          double duration;
+          //! Minimum depth (m).
+          double min_depth;
+          //! Time the depth must be held before the test (s).
+          double settle_time;
+          //! Time allowed for the conditions of the test to be met (s).
+          double start_timeout;
+          //! Largest depth error during the test (m).
+          double max_error;
+          //! Largest fraction of a window with the fin command saturated.
+          double max_saturation;
+          //! Largest yaw rate, averaged over one second (rad/s).
+          double max_turn_rate;
+          //! Smallest forward speed (m/s).
+          double min_speed;
+          //! Fin command limit of the pitch controller (rad).
+          double max_fin;
+        };
+
         //! %Task arguments.
         struct Arguments
         {
@@ -86,7 +128,29 @@ namespace Control
           bool log_parcels;
           //! Nominal time step.
           double nominal_step;
+          //! Pitch loop test.
+          TestArguments test;
         };
+
+        //! Phases of the pitch loop test.
+        enum TestPhase
+        {
+          //! No test.
+          TP_NONE,
+          //! Requested, waiting for its conditions.
+          TP_WAITING,
+          //! Square wave on.
+          TP_RUNNING
+        };
+
+        //! Window of the fin saturation check (s).
+        static const double c_test_window = 20.0;
+        //! Largest depth error before the test (m).
+        static const double c_test_settled = 0.5;
+        //! Change of the depth reference that aborts the test (m).
+        static const double c_test_zref_change = 0.05;
+        //! Margin to the fin limit counted as saturation (rad).
+        static const double c_test_fin_margin = 0.1 * DUNE::Math::c_pi / 180.0;
 
         struct Task: public Tasks::Task
         {
@@ -122,6 +186,23 @@ namespace Control
           double m_man_end;
           //! Entity of the plan engine.
           unsigned m_engine_eid;
+          //! Pitch loop test: phase, time limit of the request, time the
+          //! depth has been held since, depth reference of the test.
+          TestPhase m_test;
+          double m_test_deadline;
+          double m_test_settled;
+          double m_test_zref;
+          //! Pitch loop test record and samples with the fin saturated in
+          //! the current window.
+          PitchRecord m_rec;
+          unsigned m_test_sat;
+          //! Last fin command of the pitch controller and whether one was received.
+          double m_fin;
+          bool m_fin_valid;
+          //! Yaw rate over the last second.
+          std::vector<double> m_yaw_rate;
+          unsigned m_yaw_index;
+          double m_yaw_sum;
           //! Task arguments.
           Arguments m_args;
 
@@ -135,7 +216,16 @@ namespace Control
             m_first(true),
             m_man_goto(false),
             m_man_end(-1.0),
-            m_engine_eid(DUNE_IMC_CONST_UNK_EID)
+            m_engine_eid(DUNE_IMC_CONST_UNK_EID),
+            m_test(TP_NONE),
+            m_test_deadline(0.0),
+            m_test_settled(-1.0),
+            m_test_zref(0.0),
+            m_test_sat(0),
+            m_fin(0.0),
+            m_fin_valid(false),
+            m_yaw_index(0),
+            m_yaw_sum(0.0)
           {
             paramActive(Tasks::Parameter::SCOPE_MANEUVER, Tasks::Parameter::VISIBILITY_USER, false);
 
@@ -329,7 +419,83 @@ namespace Control
             .units(Units::Second)
             .description("Time step used when the time between estimated states is not valid");
 
+            param("Calibration -- Enabled", m_args.test.enabled)
+            .defaultValue("false")
+            .description("Run a pitch loop test when an IMC Calibration message addressed to this "
+                         "entity arrives (e.g. from a calibration maneuver)");
+
+            param("Calibration -- Amplitude", m_args.test.amplitude)
+            .defaultValue("3.0")
+            .minimumValue("0.5")
+            .maximumValue("6.0")
+            .units(Units::Degree)
+            .description("Amplitude of the square wave added to the pitch reference");
+
+            param("Calibration -- Half Period", m_args.test.half_period)
+            .defaultValue("10.0")
+            .minimumValue("2.0")
+            .units(Units::Second)
+            .description("Half period of the square wave");
+
+            param("Calibration -- Duration", m_args.test.duration)
+            .defaultValue("60.0")
+            .minimumValue("60.0")
+            .maximumValue("300.0")
+            .units(Units::Second)
+            .description("Duration of the test");
+
+            param("Calibration -- Minimum Depth", m_args.test.min_depth)
+            .defaultValue("3.0")
+            .minimumValue("1.0")
+            .units(Units::Meter)
+            .description("Smallest depth of the test");
+
+            param("Calibration -- Settling Time", m_args.test.settle_time)
+            .defaultValue("10.0")
+            .minimumValue("0.0")
+            .units(Units::Second)
+            .description("Time the depth must be held within 0.5 m of its reference before the test");
+
+            param("Calibration -- Start Timeout", m_args.test.start_timeout)
+            .defaultValue("120.0")
+            .minimumValue("10.0")
+            .units(Units::Second)
+            .description("Time allowed after a request for the conditions of the test to be met");
+
+            param("Calibration -- Maximum Depth Error", m_args.test.max_error)
+            .defaultValue("2.5")
+            .minimumValue("0.5")
+            .units(Units::Meter)
+            .description("Depth error that aborts the test");
+
+            param("Calibration -- Maximum Fin Saturation", m_args.test.max_saturation)
+            .defaultValue("0.3")
+            .minimumValue("0.0")
+            .maximumValue("1.0")
+            .description("Fraction of a 20 s window with the fin command of the pitch controller at "
+                         "its limit that aborts the test");
+
+            param("Calibration -- Maximum Yaw Rate", m_args.test.max_turn_rate)
+            .defaultValue("4.0")
+            .minimumValue("0.5")
+            .units(Units::DegreePerSecond)
+            .description("Yaw rate, averaged over one second, that aborts the test");
+
+            param("Calibration -- Minimum Speed", m_args.test.min_speed)
+            .defaultValue("0.5")
+            .minimumValue("0.1")
+            .units(Units::MeterPerSecond)
+            .description("Forward speed below which the test is aborted");
+
+            param("Pitch Controller -- Maximum Fin Command", m_args.test.max_fin)
+            .defaultValue("25.0")
+            .minimumValue("1.0")
+            .units(Units::Degree)
+            .description("Fin command limit of the pitch controller deployed in the autopilot");
+
+            bind<IMC::Calibration>(this);
             bind<IMC::ControlLoops>(this);
+            bind<IMC::DesiredControl>(this);
             bind<IMC::DesiredZ>(this);
             bind<IMC::EstimatedState>(this);
             bind<IMC::ManeuverControlState>(this);
@@ -345,6 +511,23 @@ namespace Control
 
             if (paramChanged(m_args.ctl.move_limit))
               m_args.ctl.move_limit = Angles::radians(m_args.ctl.move_limit);
+
+            if (paramChanged(m_args.test.amplitude))
+              m_args.test.amplitude = Angles::radians(m_args.test.amplitude);
+
+            if (paramChanged(m_args.test.max_turn_rate))
+              m_args.test.max_turn_rate = Angles::radians(m_args.test.max_turn_rate);
+
+            if (paramChanged(m_args.test.max_fin))
+              m_args.test.max_fin = Angles::radians(m_args.test.max_fin);
+
+            if (paramChanged(m_args.ctl.timestep))
+            {
+              const unsigned n = static_cast<unsigned>(std::max(Solver::roundEven(1.0 / m_args.ctl.timestep), 1L));
+              m_yaw_rate.assign(n, 0.0);
+              m_yaw_index = 0;
+              m_yaw_sum = 0.0;
+            }
 
             const double start = Clock::get();
             const bool valid = m_ctl.setup(m_args.ctl, m_first || paramChanged(m_args.ctl.initial_trim));
@@ -379,6 +562,46 @@ namespace Control
           onDeactivation(void)
           {
             stop();
+          }
+
+          //! Pitch loop test request.
+          void
+          consume(const IMC::Calibration* msg)
+          {
+            if (msg->getDestinationEntity() != getEntityId())
+              return;
+
+            if (!m_args.test.enabled)
+            {
+              war(DTR("pitch loop test requested but disabled"));
+              return;
+            }
+
+            if (m_test != TP_NONE)
+            {
+              war(DTR("pitch loop test requested while one is in progress"));
+              return;
+            }
+
+            inf(DTR("pitch loop test requested"));
+            m_test = TP_WAITING;
+            m_test_deadline = Clock::get() + m_args.test.start_timeout;
+            m_test_settled = -1.0;
+            reportState();
+          }
+
+          //! Fin command of the pitch controller.
+          void
+          consume(const IMC::DesiredControl* msg)
+          {
+            if (msg->getSource() != getSystemId())
+              return;
+
+            if (!(msg->flags & IMC::DesiredControl::FL_M))
+              return;
+
+            m_fin = msg->m;
+            m_fin_valid = true;
           }
 
           void
@@ -554,6 +777,16 @@ namespace Control
             if (timestep <= 0.0 || timestep > 4.0 * m_args.nominal_step)
               timestep = m_args.nominal_step;
 
+            if (!m_yaw_rate.empty())
+            {
+              m_yaw_sum += msg->r - m_yaw_rate[m_yaw_index];
+              m_yaw_rate[m_yaw_index] = msg->r;
+              m_yaw_index = (m_yaw_index + 1) % m_yaw_rate.size();
+            }
+
+            if (m_test == TP_WAITING && Clock::get() > m_test_deadline)
+              endTest(DTR("conditions not met in time"));
+
             if (!isActive() || !m_loop || !m_depth_mode)
               return;
 
@@ -565,11 +798,12 @@ namespace Control
             {
               m_ctl.activate(msg->depth, rate, msg->theta);
               m_running = true;
-              setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_ACTIVE);
+              reportState();
             }
 
             updatePreview(msg->getTimeStamp());
             m_pitch.value = m_ctl.step(m_zref, msg->depth, msg->theta, msg->u);
+            m_pitch.value = test(msg, m_pitch.value);
             dispatch(m_pitch);
 
             if (m_args.log_parcels)
@@ -583,6 +817,131 @@ namespace Control
             }
           }
 
+          //! Pitch loop test, at each control step while commanding pitch.
+          //! @param[in] msg estimated state.
+          //! @param[in] pitch pitch reference of the controller (rad).
+          //! @return pitch reference to command (rad).
+          double
+          test(const IMC::EstimatedState* msg, double pitch)
+          {
+            if (m_test == TP_NONE)
+              return pitch;
+
+            const double error = std::fabs(msg->depth - m_zref);
+            const double yaw_rate = m_yaw_rate.empty() ? 0.0 : m_yaw_sum / m_yaw_rate.size();
+
+            if (m_test == TP_WAITING)
+            {
+              const bool steady = msg->depth >= m_args.test.min_depth && error < c_test_settled
+                                  && std::fabs(yaw_rate) < m_args.test.max_turn_rate
+                                  && msg->u >= m_args.test.min_speed && m_fin_valid;
+              const double now = msg->getTimeStamp();
+
+              if (!steady)
+              {
+                m_test_settled = -1.0;
+                return pitch;
+              }
+
+              if (m_test_settled < 0.0)
+                m_test_settled = now;
+
+              if (now - m_test_settled < m_args.test.settle_time)
+                return pitch;
+
+              m_test = TP_RUNNING;
+              m_test_zref = m_zref;
+              m_test_sat = 0;
+              m_rec = PitchRecord();
+              inf(DTR("pitch loop test started at %.1f m"), m_zref);
+            }
+
+            // Abort conditions.
+            const char* abort = NULL;
+            if (error > m_args.test.max_error)
+              abort = DTR("depth error");
+            else if (std::fabs(m_zref - m_test_zref) > c_test_zref_change)
+              abort = DTR("depth reference changed");
+            else if (msg->depth < m_args.test.min_depth - m_args.test.max_error)
+              abort = DTR("too shallow");
+            else if (msg->depth > m_args.ctl.depth_limit)
+              abort = DTR("past the depth limit");
+            else if (std::fabs(yaw_rate) > m_args.test.max_turn_rate)
+              abort = DTR("turning");
+            else if (msg->u < m_args.test.min_speed)
+              abort = DTR("speed too low");
+
+            if (abort)
+            {
+              endTest(abort);
+              return pitch;
+            }
+
+            // Square wave, starting up.
+            const double dt = m_args.ctl.timestep;
+            const size_t k = m_rec.pref.size();
+            const size_t half = static_cast<size_t>(std::max(Solver::roundEven(m_args.test.half_period / dt), 1L));
+            const double wave = ((k / half) % 2 == 0) ? m_args.test.amplitude : -m_args.test.amplitude;
+            const double out = Solver::trim(pitch + wave, -m_args.ctl.max_pitch, m_args.ctl.max_pitch);
+
+            m_rec.pref.push_back(out);
+            m_rec.theta.push_back(msg->theta);
+            m_rec.q.push_back(msg->q);
+            m_rec.m.push_back(m_fin);
+            m_rec.u.push_back(msg->u);
+            if (std::fabs(m_fin) >= m_args.test.max_fin - c_test_fin_margin)
+              ++m_test_sat;
+
+            const size_t window = static_cast<size_t>(Solver::roundEven(c_test_window / dt));
+            if (m_rec.pref.size() % window == 0)
+            {
+              if (m_test_sat > m_args.test.max_saturation * static_cast<double>(window))
+              {
+                endTest(DTR("fin command saturated"));
+                return out;
+              }
+              m_test_sat = 0;
+            }
+
+            if (m_rec.pref.size() >= static_cast<size_t>(Solver::roundEven(m_args.test.duration / dt)))
+              testDone();
+
+            return out;
+          }
+
+          //! The square wave of the test is over.
+          void
+          testDone(void)
+          {
+            inf(DTR("pitch loop test done: %u samples"), static_cast<unsigned>(m_rec.pref.size()));
+            m_test = TP_NONE;
+            reportState();
+          }
+
+          //! End a test without a result.
+          //! @param[in] reason reason.
+          void
+          endTest(const char* reason)
+          {
+            war(DTR("pitch loop test aborted: %s"), reason);
+            m_test = TP_NONE;
+            m_rec = PitchRecord();
+            reportState();
+          }
+
+          //! Entity state: calibrating while a test is requested or runs,
+          //! else active while commanding pitch, else idle.
+          void
+          reportState(void)
+          {
+            if (m_test != TP_NONE)
+              setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_CALIBRATING);
+            else if (m_running)
+              setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_ACTIVE);
+            else
+              setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_IDLE);
+          }
+
           //! Stop commanding pitch.
           void
           stop(void)
@@ -593,7 +952,11 @@ namespace Control
             m_running = false;
             debug("%u optimisations, %u iterative, %u over the iteration budget",
                   m_ctl.getSolves(), m_ctl.getIterativeSolves(), m_ctl.getBudgetHits());
-            setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_IDLE);
+
+            if (m_test == TP_RUNNING)
+              endTest(DTR("depth control stopped"));
+            else
+              reportState();
           }
 
           void
