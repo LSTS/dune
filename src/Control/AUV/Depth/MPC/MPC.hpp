@@ -175,7 +175,8 @@ namespace Control
             m_budget_hits(0),
             m_pv(false),
             m_pv_delay(0.0),
-            m_pv_depth(0.0)
+            m_pv_depth(0.0),
+            m_linear(false)
           {
             for (unsigned i = 0; i < c_ne; ++i)
               m_xh[i] = 0.0;
@@ -345,7 +346,7 @@ namespace Control
             // Kalman update.
             const double inn_z = depth - m_xh[0];
             const double inn_t = theta - m_xh[2];
-            const unsigned n_upd = (depth < m_args.surface_depth) ? c_nx : c_ne;
+            const unsigned n_upd = (!m_linear && depth < m_args.surface_depth) ? c_nx : c_ne;
             for (unsigned i = 0; i < n_upd; ++i)
               m_xh[i] += md.k[i][0] * inn_z + md.k[i][1] * inn_t;
 
@@ -456,6 +457,82 @@ namespace Control
           isValid(void) const
           {
             return m_valid;
+          }
+
+          //! Parameters.
+          const Arguments&
+          getArguments(void) const
+          {
+            return m_args;
+          }
+
+          //! Control period (s).
+          double
+          getTimestep(void) const
+          {
+            return m_args.timestep;
+          }
+
+          //! Control periods per solve period.
+          unsigned
+          getStepsPerSolve(void) const
+          {
+            return m_ns;
+          }
+
+          //! Number of states of the controller: estimator, delay register
+          //! of the pitch reference and the pitch reference.
+          unsigned
+          getStateSize(void) const
+          {
+            return c_ne + m_nd + 1;
+          }
+
+          //! Controller state (getStateSize() values).
+          void
+          getState(double* x) const
+          {
+            for (unsigned i = 0; i < c_ne; ++i)
+              x[i] = m_xh[i];
+            for (unsigned i = 0; i < m_nd; ++i)
+              x[c_ne + i] = m_buf[i];
+            x[c_ne + m_nd] = m_ref;
+          }
+
+          //! Set the controller state (getStateSize() values); the next
+          //! step() solves.
+          void
+          setState(const double* x)
+          {
+            for (unsigned i = 0; i < c_ne; ++i)
+              m_xh[i] = x[i];
+            for (unsigned i = 0; i < m_nd; ++i)
+              m_buf[i] = x[c_ne + i];
+            m_ref = x[c_ne + m_nd];
+            m_count = 0;
+          }
+
+          //! Restart at the given state and disturbance estimates.
+          //! @param[in] depth depth (m).
+          //! @param[in] rate depth rate (m/s).
+          //! @param[in] theta pitch (rad).
+          //! @param[in] trim trim estimate H (m^2/s^2).
+          //! @param[in] offset pitch offset estimate (rad).
+          void
+          restartAt(double depth, double rate, double theta, double trim, double offset)
+          {
+            m_xh[4] = trim;
+            m_xh[5] = offset;
+            restart(depth, rate, theta);
+          }
+
+          //! Linear analysis: when enabled, the limits of the pitch
+          //! reference and of its rate and the depth constraints are not
+          //! applied and the estimates are not frozen near the surface.
+          void
+          setLinear(bool enabled)
+          {
+            m_linear = enabled;
           }
 
         private:
@@ -1089,6 +1166,18 @@ namespace Control
 
             bool feasible = true;
             double u = m_ref;
+            if (m_linear)
+            {
+              for (unsigned i = 0; i < nm; ++i)
+                m_plan[i] = m_du[i];
+              m_ref_start = m_ref;
+              m_ref_target = m_ref + ((m_moves[0] == 0) ? m_du[0] : 0.0);
+              m_iterations = 0;
+              m_fallback = false;
+              ++m_solves;
+              return;
+            }
+
             for (unsigned i = 0; i < nm && feasible; ++i)
             {
               u += m_du[i];
@@ -1241,6 +1330,8 @@ namespace Control
           bool m_pv;
           double m_pv_delay;
           double m_pv_depth;
+          //! Linear analysis (no limits).
+          bool m_linear;
           //! Depth reference along the horizon and its rate.
           std::vector<double> m_ref_z, m_ref_v;
           //! Work vectors.

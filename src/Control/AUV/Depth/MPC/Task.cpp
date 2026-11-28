@@ -87,7 +87,14 @@ namespace Control
       //! record with the pitch controller of the autopilot simulated as
       //! deployed (its gains are parameters of this task), in a thread of
       //! its own, and logged with a second-order estimate of the response
-      //! time of the pitch loop.
+      //! time of the pitch loop. A controller is rebuilt from the fitted
+      //! model with the tuning rule of the deployed one (Tuning; depth rate
+      //! weight "Calibration -- Depth Rate Horizon" lags), and certified at
+      //! the speed of the test (Certificate): it must be stable with
+      //! "Calibration -- Minimum Gain Margin" on fitted models whose pitch
+      //! loop response time covers both estimates, widened by
+      //! "Calibration -- Certificate Range", and with "Calibration -- Extra
+      //! Fin Delay".
       //!
       //! @author João Bogas
       namespace MPC
@@ -122,6 +129,13 @@ namespace Control
           //! Integral gain and integral limit (rad) of the pitch controller.
           double pitch_ki;
           double pitch_ilim;
+          //! Depth rate weight of the rebuilt controller, in lags T_eq.
+          double rate_horizon;
+          //! Certificate: widening of the range of the response time,
+          //! smallest gain margin (dB), extra fin delay (s).
+          double widen;
+          double min_margin;
+          double extra_delay;
         };
 
         //! %Task arguments.
@@ -166,6 +180,8 @@ namespace Control
         static const double c_fit_max_delay = 0.3;
         //! Largest delay of the second-order fit (s).
         static const double c_fit_max_step_delay = 1.0;
+        //! Plants of the certificate.
+        static const unsigned c_cert_points = 5;
 
         struct Task: public Tasks::Task
         {
@@ -522,6 +538,33 @@ namespace Control
             .units(Units::Degree)
             .description("Integral limit of the pitch controller deployed in the autopilot "
                          "(no limit when zero)");
+
+            param("Calibration -- Depth Rate Horizon", m_args.test.rate_horizon)
+            .defaultValue("3.0")
+            .minimumValue("0.5")
+            .maximumValue("10.0")
+            .description("Depth rate weight of the controller rebuilt from the fitted model, "
+                         "(horizon x T_eq)^2, with T_eq the lag from the pitch reference to the "
+                         "depth rate of the fitted model");
+
+            param("Calibration -- Certificate Range", m_args.test.widen)
+            .defaultValue("1.3")
+            .minimumValue("1.0")
+            .maximumValue("3.0")
+            .description("Factor by which the range of the pitch loop response time between the "
+                         "two estimates is widened, both ways, for the certificate");
+
+            param("Calibration -- Minimum Gain Margin", m_args.test.min_margin)
+            .defaultValue("3.0")
+            .minimumValue("0.0")
+            .description("Smallest gain margin at the pitch reference, in dB, for the certificate");
+
+            param("Calibration -- Extra Fin Delay", m_args.test.extra_delay)
+            .defaultValue("0.2")
+            .minimumValue("0.0")
+            .maximumValue("1.0")
+            .units(Units::Second)
+            .description("Extra fin delay the rebuilt controller must be stable with");
 
             bind<IMC::Calibration>(this);
             bind<IMC::ControlLoops>(this);
@@ -968,6 +1011,13 @@ namespace Control
             in.window = c_test_window;
             in.max_delay = c_fit_max_delay;
             in.max_step_delay = c_fit_max_step_delay;
+            in.args = m_args.ctl;
+            in.trim = m_ctl.getTrim();
+            in.rate_horizon = m_args.test.rate_horizon;
+            in.widen = m_args.test.widen;
+            in.points = c_cert_points;
+            in.min_margin = m_args.test.min_margin;
+            in.extra_delay = m_args.test.extra_delay;
             m_rec = PitchRecord();
 
             m_cal = new Calibration(in);
@@ -1012,6 +1062,21 @@ namespace Control
             inf(DTR("pitch loop fit in %.2f s at %.2f m/s: a %.4f, c %.4f, b %.4f, tau %.2f s, "
                     "test VAF %.1f %%, t63 %.2f s (second order %.2f s)"),
                 out.seconds, out.speed, md.a, md.c, md.b, md.tau, out.fit.vaf, out.t63, out.step.t63);
+
+            const Certificate::Result& c = out.cert;
+            for (size_t i = 0; i < c.points.size(); ++i)
+            {
+              const Certificate::Point& p = c.points[i];
+              debug("certificate: t63 x %.2f (b x %.3f): rho %.4f, gain margin %.1f dB up, %.1f dB down",
+                    p.ratio, p.fin_scale, p.margins.rho, p.margins.up, p.margins.down);
+            }
+
+            inf(DTR("rebuilt controller (T_eq %.2f s: depth rate weight %.2f, move weight %.2f, "
+                    "trim %.2f s, pitch offset %.2f s): certificate %s, t63 x %.2f to %.2f, "
+                    "%u of %u plants checked, rho with extra fin delay %.4f"),
+                out.lag, out.args.rate_weight, out.args.move_weight, out.args.trim_time, out.args.offset_time,
+                c.passed ? DTR("passed") : DTR("failed"), c.low, c.high, static_cast<unsigned>(c.points.size()),
+                c_cert_points, c.rho_delay);
 
             m_test = TP_NONE;
             reportState();
