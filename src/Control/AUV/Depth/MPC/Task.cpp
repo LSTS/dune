@@ -38,7 +38,7 @@
 
 // Local headers.
 #include "MPC.hpp"
-#include "Identification.hpp"
+#include "Calibration.hpp"
 
 using DUNE_NAMESPACES;
 
@@ -81,7 +81,13 @@ namespace Control
       //! depth reference, a turn, a low speed or the saturation of the fin
       //! command of the pitch controller goes past its limit, or when the
       //! depth control stops. The entity state is "calibrating" from the
-      //! request to the end of the test.
+      //! request to the end of the calibration.
+      //!
+      //! After the test, the pitch model (a, c, b, tau) is fitted to the
+      //! record with the pitch controller of the autopilot simulated as
+      //! deployed (its gains are parameters of this task), in a thread of
+      //! its own, and logged with a second-order estimate of the response
+      //! time of the pitch loop.
       //!
       //! @author João Bogas
       namespace MPC
@@ -113,6 +119,9 @@ namespace Control
           double min_speed;
           //! Fin command limit of the pitch controller (rad).
           double max_fin;
+          //! Integral gain and integral limit (rad) of the pitch controller.
+          double pitch_ki;
+          double pitch_ilim;
         };
 
         //! %Task arguments.
@@ -140,7 +149,9 @@ namespace Control
           //! Requested, waiting for its conditions.
           TP_WAITING,
           //! Square wave on.
-          TP_RUNNING
+          TP_RUNNING,
+          //! Fitting.
+          TP_FITTING
         };
 
         //! Window of the fin saturation check (s).
@@ -151,6 +162,10 @@ namespace Control
         static const double c_test_zref_change = 0.05;
         //! Margin to the fin limit counted as saturation (rad).
         static const double c_test_fin_margin = 0.1 * DUNE::Math::c_pi / 180.0;
+        //! Largest delay of the pitch model fit (s).
+        static const double c_fit_max_delay = 0.3;
+        //! Largest delay of the second-order fit (s).
+        static const double c_fit_max_step_delay = 1.0;
 
         struct Task: public Tasks::Task
         {
@@ -199,6 +214,8 @@ namespace Control
           //! Last fin command of the pitch controller and whether one was received.
           double m_fin;
           bool m_fin_valid;
+          //! Calibration thread.
+          Calibration* m_cal;
           //! Yaw rate over the last second.
           std::vector<double> m_yaw_rate;
           unsigned m_yaw_index;
@@ -224,6 +241,7 @@ namespace Control
             m_test_sat(0),
             m_fin(0.0),
             m_fin_valid(false),
+            m_cal(NULL),
             m_yaw_index(0),
             m_yaw_sum(0.0)
           {
@@ -493,6 +511,18 @@ namespace Control
             .units(Units::Degree)
             .description("Fin command limit of the pitch controller deployed in the autopilot");
 
+            param("Pitch Controller -- Integral Gain", m_args.test.pitch_ki)
+            .defaultValue("0.09")
+            .minimumValue("0.0")
+            .description("Integral gain of the pitch controller deployed in the autopilot");
+
+            param("Pitch Controller -- Integral Limit", m_args.test.pitch_ilim)
+            .defaultValue("1.0")
+            .minimumValue("0.0")
+            .units(Units::Degree)
+            .description("Integral limit of the pitch controller deployed in the autopilot "
+                         "(no limit when zero)");
+
             bind<IMC::Calibration>(this);
             bind<IMC::ControlLoops>(this);
             bind<IMC::DesiredControl>(this);
@@ -520,6 +550,9 @@ namespace Control
 
             if (paramChanged(m_args.test.max_fin))
               m_args.test.max_fin = Angles::radians(m_args.test.max_fin);
+
+            if (paramChanged(m_args.test.pitch_ilim))
+              m_args.test.pitch_ilim = Angles::radians(m_args.test.pitch_ilim);
 
             if (paramChanged(m_args.ctl.timestep))
             {
@@ -556,6 +589,17 @@ namespace Control
           onResourceInitialization(void)
           {
             setEntityState(IMC::EntityState::ESTA_NORMAL, Status::CODE_IDLE);
+          }
+
+          void
+          onResourceRelease(void)
+          {
+            if (m_cal != NULL)
+            {
+              m_cal->stopAndJoin();
+              delete m_cal;
+              m_cal = NULL;
+            }
           }
 
           void
@@ -787,6 +831,8 @@ namespace Control
             if (m_test == TP_WAITING && Clock::get() > m_test_deadline)
               endTest(DTR("conditions not met in time"));
 
+            checkCalibration();
+
             if (!isActive() || !m_loop || !m_depth_mode)
               return;
 
@@ -824,7 +870,7 @@ namespace Control
           double
           test(const IMC::EstimatedState* msg, double pitch)
           {
-            if (m_test == TP_NONE)
+            if (m_test == TP_NONE || m_test == TP_FITTING)
               return pitch;
 
             const double error = std::fabs(msg->depth - m_zref);
@@ -909,21 +955,74 @@ namespace Control
             return out;
           }
 
-          //! The square wave of the test is over.
+          //! The square wave of the test is over: start the calibration.
           void
           testDone(void)
           {
             inf(DTR("pitch loop test done: %u samples"), static_cast<unsigned>(m_rec.pref.size()));
+
+            Calibration::Input in;
+            in.rec = m_rec;
+            in.pitch_loop = pitchLoop();
+            in.timestep = m_args.ctl.timestep;
+            in.window = c_test_window;
+            in.max_delay = c_fit_max_delay;
+            in.max_step_delay = c_fit_max_step_delay;
+            m_rec = PitchRecord();
+
+            m_cal = new Calibration(in);
+            m_cal->start();
+            m_test = TP_FITTING;
+            reportState();
+          }
+
+          //! Pitch controller of the autopilot.
+          PitchLoop
+          pitchLoop(void) const
+          {
+            PitchLoop pl;
+            pl.kp = m_args.ctl.pitch_kp;
+            pl.ki = m_args.test.pitch_ki;
+            pl.kd = m_args.ctl.pitch_kd;
+            pl.ilim = m_args.test.pitch_ilim;
+            pl.max_fin = m_args.test.max_fin;
+            pl.ref_rate = m_args.ctl.pitch_ref_rate;
+            return pl;
+          }
+
+          //! Take the result of the calibration thread when it is done.
+          void
+          checkCalibration(void)
+          {
+            if (m_cal == NULL || !m_cal->isDead())
+              return;
+
+            m_cal->join();
+            const Calibration::Output out = m_cal->getOutput();
+            delete m_cal;
+            m_cal = NULL;
+
+            if (!out.valid)
+            {
+              endTest(out.reason.c_str());
+              return;
+            }
+
+            const PitchModel& md = out.fit.model;
+            inf(DTR("pitch loop fit in %.2f s at %.2f m/s: a %.4f, c %.4f, b %.4f, tau %.2f s, "
+                    "test VAF %.1f %%, t63 %.2f s (second order %.2f s)"),
+                out.seconds, out.speed, md.a, md.c, md.b, md.tau, out.fit.vaf, out.t63, out.step.t63);
+
             m_test = TP_NONE;
             reportState();
           }
 
-          //! End a test without a result.
+          //! End a calibration without a result.
           //! @param[in] reason reason.
           void
           endTest(const char* reason)
           {
-            war(DTR("pitch loop test aborted: %s"), reason);
+            war(DTR("pitch loop calibration stopped: %s"), reason);
             m_test = TP_NONE;
             m_rec = PitchRecord();
             reportState();
@@ -963,7 +1062,10 @@ namespace Control
           onMain(void)
           {
             while (!stopping())
+            {
               waitForMessages(1.0);
+              checkCalibration();
+            }
           }
         };
       }
