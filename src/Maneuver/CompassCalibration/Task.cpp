@@ -47,6 +47,23 @@ namespace Maneuver
     static const float c_min_amplitude = 0.5f;
     //! Minimum number of turns for admissible solution.
     static const unsigned c_min_turns = 3;
+    //! Time for the depth controller to accept the pitch loop calibration (s).
+    static const double c_pitch_accept_time = 5.0;
+
+    //! Phases of the pitch loop calibration.
+    enum PitchPhase
+    {
+      //! Not started.
+      PP_NONE,
+      //! Leg to start at the next estimated state.
+      PP_LEG,
+      //! Leg started, calibration requested.
+      PP_REQUESTED,
+      //! Depth controller calibrating.
+      PP_CALIBRATING,
+      //! Over.
+      PP_DONE
+    };
 
     struct Arguments
     {
@@ -60,6 +77,12 @@ namespace Maneuver
       float turns;
       //! Perform compass calibration if true
       bool compass_calib;
+      //! Calibrate the pitch loop on a straight leg.
+      bool pitch_calib;
+      //! Entity label of the depth controller.
+      std::string depth_label;
+      //! Length of the leg of the pitch loop calibration.
+      float leg_length;
     };
 
     //! Calibration channel of a single AHRS entity.
@@ -105,6 +128,13 @@ namespace Maneuver
       float m_accum_psi;
       //! Yoyo's amplitude
       float m_amplitude;
+      //! Pitch loop calibration: phase, time of the request, entity of the
+      //! depth controller and its "calibrating" and "calibrated" states.
+      PitchPhase m_pitch_phase;
+      double m_pitch_request;
+      unsigned m_depth_eid;
+      std::string m_state_calibrating;
+      std::string m_state_calibrated;
       //! Task arguments.
       Arguments m_args;
 
@@ -113,7 +143,10 @@ namespace Maneuver
         m_yoyo(NULL),
         m_calibrating(false),
         m_calibrated(false),
-        m_yoyo_ing(false)
+        m_yoyo_ing(false),
+        m_pitch_phase(PP_NONE),
+        m_pitch_request(0.0),
+        m_depth_eid(DUNE_IMC_CONST_UNK_EID)
       {
         param("Maximum Pitch Variation", m_args.variation)
         .defaultValue("10.0")
@@ -137,7 +170,29 @@ namespace Maneuver
         .defaultValue("true")
         .description("Perform compass calibration if true");
 
+        param("Calibrate Pitch Loop", m_args.pitch_calib)
+        .defaultValue("false")
+        .description("After the turns (or, without compass calibration, instead of them), "
+                     "follow a straight leg at the depth of the maneuver and ask the depth "
+                     "controller for a pitch loop calibration");
+
+        param("Depth Controller Entity Label", m_args.depth_label)
+        .defaultValue("Depth MPC")
+        .description("Entity label of the depth controller that calibrates the pitch loop");
+
+        param("Pitch Loop Leg Length", m_args.leg_length)
+        .defaultValue("150.0")
+        .minimumValue("50.0")
+        .units(Units::Meter)
+        .description("Length of the straight leg of the pitch loop calibration: along the "
+                     "heading at the end of the turns, or towards the maneuver's location "
+                     "without compass calibration");
+
+        m_state_calibrating = DTR(Status::getString(Status::CODE_CALIBRATING));
+        m_state_calibrated = DTR(Status::getString(Status::CODE_CALIBRATED));
+
         bindToManeuver<Task, IMC::CompassCalibration>();
+        bind<IMC::EntityState>(this);
         bind<IMC::EstimatedState>(this);
         bind<IMC::EulerAngles>(this);
         bind<IMC::MagneticField>(this);
@@ -165,6 +220,15 @@ namespace Maneuver
       void
       onEntityResolution(void)
       {
+        try
+        {
+          m_depth_eid = resolveEntity(m_args.depth_label);
+        }
+        catch (...)
+        {
+          m_depth_eid = DUNE_IMC_CONST_UNK_EID;
+        }
+
         m_channels.clear();
 
         for (const std::string& label : m_args.label_ahrs)
@@ -255,13 +319,12 @@ namespace Maneuver
         // set but do not send
         m_pitch.value = 0;
 
-        dispatch(m_path);
-
         m_end_time = -1;
         m_calibrating = false;
         m_calibrated = false;
         m_yoyo_ing = false;
         m_dispatched = false;
+        m_pitch_phase = PP_NONE;
 
         // Clear compass_calibration data
         clearCalibration();
@@ -281,6 +344,14 @@ namespace Maneuver
         m_yoyo = new YoYoMotion(this, maneuver->pitch, maneuver->z,
                                 (IMC::ZUnits)maneuver->z_units,
                                 maneuver->amplitude, m_args.variation);
+
+        // Pitch loop calibration only: straight to the leg, towards the
+        // maneuver's location, from the vehicle's position (known at the
+        // next estimated state, as the maneuver was inactive until now).
+        if (m_args.pitch_calib && !m_args.compass_calib)
+          m_pitch_phase = PP_LEG;
+        else
+          dispatch(m_path);
       }
 
       void
@@ -291,10 +362,49 @@ namespace Maneuver
 
         m_estate = *msg;
 
+        if (m_pitch_phase == PP_LEG)
+        {
+          startPitchLeg(true);
+          return;
+        }
+
+        if (m_pitch_phase == PP_REQUESTED && Clock::get() - m_pitch_request > c_pitch_accept_time)
+        {
+          war(DTR("depth controller did not start a pitch loop calibration"));
+          m_pitch_phase = PP_DONE;
+          signalCompletion();
+          return;
+        }
+
         if (!m_yoyo_ing)
           return;
 
         yoyoMotion(false);
+      }
+
+      //! State of the depth controller during the pitch loop calibration.
+      void
+      consume(const IMC::EntityState* msg)
+      {
+        if (msg->getSource() != getSystemId() || msg->getSourceEntity() != m_depth_eid)
+          return;
+
+        if (m_pitch_phase == PP_REQUESTED && msg->description == m_state_calibrating)
+        {
+          m_pitch_phase = PP_CALIBRATING;
+          return;
+        }
+
+        if (m_pitch_phase != PP_CALIBRATING || msg->description == m_state_calibrating)
+          return;
+
+        m_pitch_phase = PP_DONE;
+        if (msg->description == m_state_calibrated)
+          inf(DTR("pitch loop calibrated"));
+        else
+          war(DTR("pitch loop calibration ended without a new controller"));
+
+        signalCompletion();
       }
 
       void
@@ -324,6 +434,23 @@ namespace Maneuver
       void
       onPathControlState(const IMC::PathControlState* pcs)
       {
+        if (m_pitch_phase != PP_NONE)
+        {
+          if (m_pitch_phase == PP_DONE)
+            return;
+
+          if (pcs->flags & IMC::PathControlState::FL_NEAR)
+          {
+            war(DTR("pitch loop calibration leg over before the calibration"));
+            m_pitch_phase = PP_DONE;
+            signalCompletion();
+            return;
+          }
+
+          signalProgress(pcs->eta);
+          return;
+        }
+
         if ((pcs->flags & IMC::PathControlState::FL_LOITERING) && !m_yoyo_ing)
         {
           setControl(IMC::CL_PATH | IMC::CL_PITCH);
@@ -368,8 +495,7 @@ namespace Maneuver
             else if (now >= m_end_time)
             {
               calibrate(true);
-
-              signalCompletion();
+              turnsDone();
               return;
             }
             else
@@ -387,8 +513,7 @@ namespace Maneuver
             debug("described %.1f turns for calibration", m_args.turns);
 
             calibrate(true);
-
-            signalCompletion();
+            turnsDone();
             return;
           }
         }
@@ -399,6 +524,77 @@ namespace Maneuver
           else
             signalProgress();
         }
+      }
+
+      //! The turns are over: complete, or go on with the pitch loop
+      //! calibration.
+      void
+      turnsDone(void)
+      {
+        if (m_args.pitch_calib)
+          startPitchLeg(false);
+        else
+          signalCompletion();
+      }
+
+      //! Start the straight leg of the pitch loop calibration at the
+      //! depth of the maneuver and request the calibration.
+      //! @param[in] to_target leg towards the maneuver's location, else
+      //! along the current heading.
+      void
+      startPitchLeg(bool to_target)
+      {
+        m_yoyo_ing = false;
+
+        if (m_depth_eid == DUNE_IMC_CONST_UNK_EID)
+        {
+          war(DTR("no depth controller '%s', pitch loop not calibrated"), m_args.depth_label.c_str());
+          m_pitch_phase = PP_DONE;
+          signalCompletion();
+          return;
+        }
+
+        double lat = 0.0;
+        double lon = 0.0;
+        Coordinates::toWGS84(m_estate, lat, lon);
+
+        double bearing = m_estate.psi;
+        if (to_target)
+        {
+          double range = 0.0;
+          WGS84::getNEBearingAndRange(lat, lon, m_path.end_lat, m_path.end_lon, &bearing, &range);
+        }
+
+        double end_lat = lat;
+        double end_lon = lon;
+        WGS84::displace(m_args.leg_length * std::cos(bearing), m_args.leg_length * std::sin(bearing),
+                        &end_lat, &end_lon);
+
+        IMC::DesiredPath leg;
+        leg.start_lat = lat;
+        leg.start_lon = lon;
+        leg.start_z = m_path.end_z;
+        leg.start_z_units = m_path.end_z_units;
+        leg.end_lat = end_lat;
+        leg.end_lon = end_lon;
+        leg.end_z = m_path.end_z;
+        leg.end_z_units = m_path.end_z_units;
+        leg.speed = m_path.speed;
+        leg.speed_units = m_path.speed_units;
+        leg.lradius = 0;
+        leg.flags = IMC::DesiredPath::FL_START;
+
+        setControl(IMC::CL_PATH);
+        dispatch(leg);
+
+        IMC::Calibration calib;
+        calib.duration = 0;
+        calib.setDestinationEntity(m_depth_eid);
+        dispatch(calib);
+
+        m_pitch_phase = PP_REQUESTED;
+        m_pitch_request = Clock::get();
+        inf(DTR("pitch loop calibration leg of %.0f m"), m_args.leg_length);
       }
 
       //! Run compass calibration.
