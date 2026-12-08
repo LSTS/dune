@@ -28,6 +28,7 @@
 //***************************************************************************
 
 // ISO C++ 98 headers.
+#include <algorithm>
 #include <limits>
 
 // DUNE headers.
@@ -58,6 +59,9 @@ namespace DUNE
     static const float c_max_brake_time = 30.0;
     //! Depth margin when limiting depth in bottom tracker
     static const float c_depth_margin = 1.0;
+    //! Section and option of the attitude controller's pitch reference limit.
+    static const char* c_attitude_section = "Control.AUV.Attitude";
+    static const char* c_max_pitch_ref_option = "Maximum Pitch Reference";
 
     PathController::PathController(std::string name, Tasks::Context& ctx):
       Task(name, ctx),
@@ -212,6 +216,22 @@ namespace DUNE
 
       m_ctx.config.get("General", "Absolute Minimum Altitude", "1.2", m_btd.args.min_alt);
 
+      // The attitude controller cannot command more pitch than its
+      // reference limit, so a slope above it cannot be followed.  Read the
+      // limit only if it is configured (do not create the option).
+      m_btd.max_pitch_ref = -1.0;
+      std::vector<std::string> secs = m_ctx.config.sections();
+      if (std::find(secs.begin(), secs.end(), c_attitude_section) != secs.end())
+      {
+        std::vector<std::string> opts = m_ctx.config.options(c_attitude_section);
+        if (std::find(opts.begin(), opts.end(), c_max_pitch_ref_option) != opts.end())
+        {
+          m_ctx.config.get(c_attitude_section, c_max_pitch_ref_option, "-1.0", m_btd.max_pitch_ref);
+          if (m_btd.max_pitch_ref > 0.0)
+            m_btd.max_pitch_ref = Angles::radians(m_btd.max_pitch_ref);
+        }
+      }
+
       m_ctx.config.get("General", "Time Of Arrival Factor", "5.0", m_time_factor);
       
       param("Radius To Endpoint", m_end_radius)
@@ -265,7 +285,18 @@ namespace DUNE
         if (m_btd.enabled)
         {
           if (paramChanged(m_btd.args.safe_pitch))
+          {
             m_btd.args.safe_pitch = Angles::radians(m_btd.args.safe_pitch);
+
+            // A slope steeper than the pitch the attitude controller can
+            // command cannot be followed: never call it safe.
+            if (m_btd.max_pitch_ref > 0.0 && m_btd.args.safe_pitch > m_btd.max_pitch_ref)
+            {
+              war(DTR("bottom track safe pitch %.1f deg capped to the pitch reference limit %.1f deg"),
+                  Angles::degrees(m_btd.args.safe_pitch), Angles::degrees(m_btd.max_pitch_ref));
+              m_btd.args.safe_pitch = m_btd.max_pitch_ref;
+            }
+          }
 
           if (paramChanged(m_btd.args.slope_hyst))
             m_btd.args.slope_hyst = Angles::radians(m_btd.args.slope_hyst);
