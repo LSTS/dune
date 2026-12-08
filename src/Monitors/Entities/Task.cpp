@@ -56,6 +56,8 @@ namespace Monitors
       uint8_t state;
       //! Monitored flag.
       bool monitor;
+      //! Payload flag: a silent payload entity is a fault, not a vehicle error.
+      bool payload;
       //! Time of last state transition
       double last_transition;
       //! Consecutive changes in a short time
@@ -66,6 +68,7 @@ namespace Monitors
         time(t),
         state(IMC::EntityState::ESTA_BOOT),
         monitor(false),
+        payload(false),
         last_transition(0.0),
         transitions(0)
       { }
@@ -79,6 +82,8 @@ namespace Monitors
       std::vector<std::string> defmon;
       //! Additional default entities to monitor in Hardware profile
       std::vector<std::string> defmon_hw;
+      //! Entities whose silence or fault is not a vehicle error
+      std::vector<std::string> payload_ents;
       //! Minimum gap for state transitioning
       float transition_gap;
       //! Maximum number of consecutive transitions before starting to ignore
@@ -116,6 +121,10 @@ namespace Monitors
         param("Default Monitoring -- Hardware", m_args.defmon_hw)
         .defaultValue("")
         .description("Additional default entities to monitor in Hardware profile");
+
+        param("Payload Entities", m_args.payload_ents)
+        .defaultValue("")
+        .description("Entities whose report timeout or fault is not a vehicle error");
 
         param("Transition Time Gap", m_args.transition_gap)
         .units(Units::Second)
@@ -159,6 +168,19 @@ namespace Monitors
           m_record.push_back(ESRecord(ents[i]->label, now));
 
           trace("%d %s", i, ents[i]->label.c_str());
+        }
+
+        // Mark the payload entities.
+        for (unsigned int i = 0; i < m_args.payload_ents.size(); ++i)
+        {
+          try
+          {
+            m_record[resolveEntity(m_args.payload_ents[i])].payload = true;
+          }
+          catch (std::runtime_error& e)
+          {
+            err(DTR("unknown payload entity %s (%s)"), m_args.payload_ents[i].c_str(), e.what());
+          }
         }
 
         // Enable the defaults initially
@@ -408,6 +430,10 @@ namespace Monitors
             case IMC::EntityState::ESTA_NORMAL:
               break;
             case IMC::EntityState::ESTA_FAULT:
+              // A payload fault is reported but is not a vehicle error.
+              if (r.payload)
+                break;
+              // fall through
             case IMC::EntityState::ESTA_ERROR:
             case IMC::EntityState::ESTA_FAILURE:
               if (m_ems.ccount++ > 0)
@@ -433,10 +459,22 @@ namespace Monitors
         for (unsigned int i = 0; i < m_record.size(); i++)
         {
           ESRecord& r = m_record[i];
-          if (now - r.time > m_args.report_timeout &&
-              r.state != IMC::EntityState::ESTA_FAILURE)
+          // A payload entity times out into FAULT and any other entity
+          // into FAILURE.  A payload entity that last reported ERROR or
+          // FAILURE itself keeps the FAILURE path: its silence must not
+          // soften a failure it announced.
+          bool soft = r.payload && r.state != IMC::EntityState::ESTA_ERROR
+                      && r.state != IMC::EntityState::ESTA_FAILURE;
+          uint8_t silent = soft ? IMC::EntityState::ESTA_FAULT : IMC::EntityState::ESTA_FAILURE;
+
+          if (now - r.time > m_args.report_timeout && r.state != silent)
           {
-            if (r.monitor)
+            if (r.monitor && soft)
+            {
+              war(DTR("%s -- status not reported after %0.2f seconds"),
+                  DTR(r.label.c_str()), m_args.report_timeout);
+            }
+            else if (r.monitor)
             {
               err(DTR("%s -- status not reported after %0.2f seconds"),
                   DTR(r.label.c_str()), m_args.report_timeout);
@@ -446,7 +484,7 @@ namespace Monitors
             }
 
             r.time = now;
-            r.state = IMC::EntityState::ESTA_FAILURE;
+            r.state = silent;
           }
         }
       }
