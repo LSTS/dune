@@ -477,6 +477,9 @@ namespace DUNE
         bool enabled;
         //! Arguments for the bottom tracker
         BottomTracker::Arguments args;
+        //! Pitch reference limit of the attitude controller (rad),
+        //! negative if not configured.
+        float max_pitch_ref;
       } m_btd;
       //! Entity for the bottom tracker.
       Entities::BasicEntity* m_bt_entity;
