@@ -625,11 +625,14 @@ namespace Control
           // compute brake margin in radians
           float ang = m_args.max_fin_rot * m_args.brake_margin;
 
+          // Drag-only pose: in each pair the two fins turn opposite ways
+          // (no yaw, no pitch) and the roll of one pair cancels the roll
+          // of the other (see computeProducedTorque).
           m_fins[0].value = ang;
           m_fins[3].value = -ang;
 
-          m_fins[1].value = -ang;
-          m_fins[2].value = ang;
+          m_fins[1].value = ang;
+          m_fins[2].value = -ang;
 
           float h_margin_left = m_args.max_fin_rot * (1.0 - m_args.brake_margin);
 
@@ -641,25 +644,44 @@ namespace Control
           m_fins[1].value -= ang;
           m_fins[2].value -= ang;
 
-          // recalculate horizontal margin
-          h_margin_left = m_args.max_fin_rot - std::abs(ang);
+          // Allocate K with the room left on each horizontal fin after the
+          // braking position and the pitch part (fin 1 gets +ang, fin 2
+          // gets -ang), so that pitch keeps priority and no fin leaves
+          // its range.  A pair produces half of the roll of all four fins
+          // turned by the same angle, so the even share k_share on both
+          // pairs gives the demanded roll.
+          float k_share = (k / m_args.conv[0]) / c_fins;
+          ang = k_share;
 
-          // Allocate K
-          ang = (k / m_args.conv[0]) / c_fins;
-
-          ang = trimValue(ang, -h_margin_left, h_margin_left);
+          float k_min = std::max(-m_args.max_fin_rot - m_fins[1].value, m_fins[2].value - m_args.max_fin_rot);
+          float k_max = std::min(m_args.max_fin_rot - m_fins[1].value, m_fins[2].value + m_args.max_fin_rot);
+          ang = trimValue(ang, k_min, k_max);
 
           m_fins[1].value += ang;
           m_fins[2].value -= ang;
 
-          float v_margin_left = m_args.max_fin_rot * (1.0 - m_args.brake_margin);
+          // The vertical pair takes the rest of 2 * k_share, with the room
+          // left on each vertical fin (fin 0 gets -ang, fin 3 gets +ang).
+          float h_ang = ang;
+          ang = 2.0f * k_share - h_ang;
 
-          ang = (k / m_args.conv[0]) / c_fins - ang;
-
-          ang = trimValue(ang, -v_margin_left, v_margin_left);
+          float v_min = std::max(m_fins[0].value - m_args.max_fin_rot, -m_args.max_fin_rot - m_fins[3].value);
+          float v_max = std::min(m_fins[0].value + m_args.max_fin_rot, m_args.max_fin_rot - m_fins[3].value);
+          ang = trimValue(ang, v_min, v_max);
 
           m_fins[0].value -= ang;
           m_fins[3].value += ang;
+
+          // What the vertical pair could not take goes back to the
+          // horizontal pair, within its remaining room.
+          ang = 2.0f * k_share - h_ang - ang;
+
+          k_min = std::max(-m_args.max_fin_rot - m_fins[1].value, m_fins[2].value - m_args.max_fin_rot);
+          k_max = std::min(m_args.max_fin_rot - m_fins[1].value, m_fins[2].value + m_args.max_fin_rot);
+          ang = trimValue(ang, k_min, k_max);
+
+          m_fins[1].value += ang;
+          m_fins[2].value -= ang;
 
           dispatchAllFins();
         }
@@ -668,10 +690,11 @@ namespace Control
         void
         brake(void)
         {
+          // Drag-only pose, as in brake(k, m).
           m_fins[0].value = m_args.max_fin_rot;
           m_fins[3].value = -m_args.max_fin_rot;
-          m_fins[1].value = -m_args.max_fin_rot;
-          m_fins[2].value = m_args.max_fin_rot;
+          m_fins[1].value = m_args.max_fin_rot;
+          m_fins[2].value = -m_args.max_fin_rot;
 
           dispatchAllFins();
         }
