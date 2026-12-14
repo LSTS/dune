@@ -529,8 +529,8 @@ namespace Control
             .description("Yaw rate, averaged over one second, that aborts the test");
 
             param("Calibration -- Minimum Speed", m_args.test.min_speed)
-            .defaultValue("0.5")
-            .minimumValue("0.1")
+            .defaultValue("1.0")
+            .minimumValue("1.0")
             .units(Units::MeterPerSecond)
             .description("Forward speed below which the test is aborted");
 
