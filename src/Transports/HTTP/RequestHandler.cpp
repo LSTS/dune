@@ -308,9 +308,11 @@ namespace Transports
       Utils::TupleList headers(hdr, ":", "\r\n", true);
 
       // Parse request line (field widths match the size of the buffers;
-      // mtd_end is where the scan of the method stopped).
+      // mtd_end and uri_end are where the scans of the method and the URI
+      // stopped).
       int mtd_end = 0;
-      if (std::sscanf(hdr, "%15s%n %511s %*s", mtd, &mtd_end, uri) == 2)
+      int uri_end = 0;
+      if (std::sscanf(hdr, "%15s%n %511s%n %*s", mtd, &mtd_end, uri, &uri_end) == 2)
       {
         // A method cut at the size of its buffer is not one we serve.
         if (!std::isspace(static_cast<unsigned char>(hdr[mtd_end])))
@@ -320,8 +322,9 @@ namespace Transports
           return;
         }
 
-        // A URI that fills its buffer is too long.
-        if (std::strlen(uri) >= sizeof(uri) - 1)
+        // A URI was cut only if the scan stopped before white space or the
+        // end of the header: a URI of exactly 511 characters is valid.
+        if (hdr[uri_end] != '\0' && !std::isspace(static_cast<unsigned char>(hdr[uri_end])))
         {
           delete[] hdr;
           sendResponse414(sock);
