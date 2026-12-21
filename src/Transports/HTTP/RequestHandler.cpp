@@ -28,6 +28,7 @@
 //***************************************************************************
 
 // ISO C++ 98 headers.
+#include <cctype>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -54,6 +55,7 @@
 #define STATUS_LINE_414 "HTTP/1.0 414 Request-URI Too Long\r\n"
 #define STATUS_LINE_416 "HTTP/1.0 416 Requested Range Not Satisfiable\r\n"
 #define STATUS_LINE_500 "HTTP/1.0 500 Internal Server Error\r\n"
+#define STATUS_LINE_501 "HTTP/1.0 501 Not Implemented\r\n"
 #define STATUS_LINE_503 "HTTP/1.0 503 Service Unavailable\r\n"
 
 namespace Transports
@@ -147,6 +149,13 @@ namespace Transports
     {
       sendHeader(sock, STATUS_LINE_500, 21);
       sock->write("Internal Server Error", 21);
+    }
+
+    void
+    RequestHandler::sendResponse501(TCPSocket* sock)
+    {
+      sendHeader(sock, STATUS_LINE_501, 15);
+      sock->write("Not Implemented", 15);
     }
 
     void
@@ -298,11 +307,21 @@ namespace Transports
 
       Utils::TupleList headers(hdr, ":", "\r\n", true);
 
-      // Parse request line (field widths match the size of the buffers).
-      if (std::sscanf(hdr, "%15s %511s %*s", mtd, uri) == 2)
+      // Parse request line (field widths match the size of the buffers;
+      // mtd_end is where the scan of the method stopped).
+      int mtd_end = 0;
+      if (std::sscanf(hdr, "%15s%n %511s %*s", mtd, &mtd_end, uri) == 2)
       {
-        // A method or URI that fills its buffer is too long.
-        if ((std::strlen(mtd) >= sizeof(mtd) - 1) || (std::strlen(uri) >= sizeof(uri) - 1))
+        // A method cut at the size of its buffer is not one we serve.
+        if (!std::isspace(static_cast<unsigned char>(hdr[mtd_end])))
+        {
+          delete[] hdr;
+          sendResponse501(sock);
+          return;
+        }
+
+        // A URI that fills its buffer is too long.
+        if (std::strlen(uri) >= sizeof(uri) - 1)
         {
           delete[] hdr;
           sendResponse414(sock);

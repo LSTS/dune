@@ -99,6 +99,9 @@ namespace Transports
       sendResponse500(TCPSocket* sock);
 
       void
+      sendResponse501(TCPSocket* sock);
+
+      void
       sendResponse503(TCPSocket* sock);
 
       void
