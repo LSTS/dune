@@ -238,14 +238,16 @@ namespace Control
             if (m_pitch_tol == 0.0f)
               return;
 
-            msg += " | depth tracking | depth: " + String::str("%.2f", m_depth) + "m";
+            float depth = m_depth.mean();
+
+            msg += " | depth tracking | depth: " + String::str("%.2f", depth) + "m";
 
             float pitch_error = m_pitch.mean() - m_forced_pitch.value;
             bool tracking_ok = std::fabs(pitch_error) < m_pitch_tol;
             bool diving_enough = m_depth_rate.check() >= m_depth_rate_tol;
 
             m_owner->spew("depth=%.2f m | pitch_error=%.2f deg | pitch_tol=%.2f deg | depth_rate=%.2f m/s | depth_rate_tol=%.2f m/s",
-                          m_depth.mean(), Angles::degrees(pitch_error), Angles::degrees(m_pitch_tol),
+                          depth, Angles::degrees(pitch_error), Angles::degrees(m_pitch_tol),
                           m_depth_rate.check(), m_depth_rate_tol);
 
             if (tracking_ok && diving_enough)
