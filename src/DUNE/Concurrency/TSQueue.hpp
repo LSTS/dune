@@ -78,7 +78,7 @@ namespace DUNE
           return v;
         }
 
-        return 0;
+        return T();
       }
 
       //! Retrieve the first element of the queue and removes it from

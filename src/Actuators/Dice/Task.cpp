@@ -173,6 +173,7 @@ namespace Actuators
         return eid;
       }
 
+#if __cplusplus >= 201402L
       std::unique_ptr<Utils::Actuators::Models::RPM::Model>
       getModel(const std::string model)
       {
@@ -183,6 +184,18 @@ namespace Actuators
         
         throw std::invalid_argument("Invalid thruster model name");
       }
+#else
+      std::unique_ptr<Utils::Actuators::Models::RPM::Model>
+      getModel(const std::string model)
+      {
+        if (model == "T200")
+          return std::unique_ptr<Utils::Actuators::Models::RPM::Model>(new Utils::Actuators::Models::RPM::T200());
+        else if (model == "T500")
+          return std::unique_ptr<Utils::Actuators::Models::RPM::Model>(new Utils::Actuators::Models::RPM::T500());
+
+        throw std::invalid_argument("Invalid thruster model name");
+      }
+#endif
 
       //! Update internal state with new parameter values.
       void

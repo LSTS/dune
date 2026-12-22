@@ -46,7 +46,11 @@ namespace DUNE
     static std::unique_ptr<CustomMessageFilter>
     create(DUNE::Tasks::Task* task, const std::string& spec)
     {
+#if __cplusplus >= 201402L
       return std::make_unique<Type>(task, spec);
+#else
+      return std::unique_ptr<Type>(new Type(task, spec));
+#endif
     }
 
     static std::pair<uint32_t, std::string> pairs_id_abbrev[] =

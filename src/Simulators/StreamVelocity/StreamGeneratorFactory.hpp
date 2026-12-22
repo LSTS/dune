@@ -52,9 +52,16 @@ namespace Simulators
       factory(Configuration const& config)
       {
         if (config.type == "Constant")
+        {
+#if __cplusplus >= 201402L
           return std::make_unique<StreamGenerator>(config.default_wx, config.default_wy,
                                                    config.default_wz);
-        
+#else
+          return std::unique_ptr<StreamGenerator>(new StreamGenerator(config.default_wx, config.default_wy,
+                                                                     config.default_wz));
+#endif
+        }
+
         if (config.type == "Gridded 2D Model Data")
         {
           GriddedModelDataConfig mdcfg;
@@ -72,14 +79,24 @@ namespace Simulators
           //!   npts - array with the number of points in each dimension.
           mdcfg.grid_path = "grid";
 
+#if __cplusplus >= 201402L
           return std::make_unique<Gridded2DModelDataStreamGenerator>(
             mdcfg, config.default_wx, config.default_wy, config.default_wz);
+#else
+          return std::unique_ptr<StreamGenerator>(new Gridded2DModelDataStreamGenerator(
+            mdcfg, config.default_wx, config.default_wy, config.default_wz));
+#endif
         }
 
         if(config.type == "Sinusoidal")
         {
+#if __cplusplus >= 201402L
           return std::make_unique<SinusoidalStreamGenerator>(
                  config.sinusoidal_amplitude, config.sinusoidal_period, config.sinusoidal_phase, config.sinusoidal_slope);
+#else
+          return std::unique_ptr<StreamGenerator>(new SinusoidalStreamGenerator(
+                 config.sinusoidal_amplitude, config.sinusoidal_period, config.sinusoidal_phase, config.sinusoidal_slope));
+#endif
         }
 
         throw std::runtime_error(DTR("Unknown stream velocity source type."));

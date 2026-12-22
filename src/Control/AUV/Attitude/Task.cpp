@@ -367,7 +367,11 @@ namespace Control
           if (m_ca_args.enabled)
             m_ca = new CoarseAltitude(&m_ca_args);
 
+#if __cplusplus >= 201402L
           m_vref = std::make_unique<FIRFilter<float>>(m_args.vref_filt_weights);
+#else
+          m_vref = std::unique_ptr<FIRFilter<float>>(new FIRFilter<float>(m_args.vref_filt_weights));
+#endif
         }
 
         //! Release Resources.

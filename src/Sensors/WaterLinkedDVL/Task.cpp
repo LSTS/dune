@@ -207,7 +207,11 @@ namespace Sensors
         bool is_serial = false;
         if (!m_driver)
         {
+#if __cplusplus >= 201402L
           m_driver = std::make_unique<Driver>(this, m_alt_dvl, m_alt_flt);
+#else
+          m_driver.reset(new Driver(this, m_alt_dvl, m_alt_flt));
+#endif
         }
         try
         {

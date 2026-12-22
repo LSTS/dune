@@ -58,7 +58,11 @@ namespace DUNE
   namespace Parsers
   {
     HDF5Reader::HDF5Reader(std::string const& filename)
+#if __cplusplus >= 201402L
         : m_file(std::make_unique<File>())
+#else
+        : m_file(new File())
+#endif
     {
 #ifndef DUNE_H5CPP_ENABLED
       (void)filename;
