@@ -29,20 +29,7 @@
 
 #pragma once
 
-#ifdef DUNE_LEGACY
-#include <boost/optional.hpp>
-
-namespace DUNE
-{
-  namespace Optional 
-  {
-    template<typename T>
-    using optional = boost::optional<T>;
-
-    constexpr auto nullopt = boost::none;
-  }
-}
-#else
+#if __cplusplus >= 201703L
 #include <optional>
 
 namespace DUNE
@@ -55,4 +42,21 @@ namespace DUNE
     constexpr auto nullopt = std::nullopt;
   }
 }
+#define DUNE_HAS_OPTIONAL 1
+#elif defined(DUNE_SYS_HAS_BOOST)
+#include <boost/optional.hpp>
+
+namespace DUNE
+{
+  namespace Optional 
+  {
+    template<typename T>
+    using optional = boost::optional<T>;
+
+    constexpr auto nullopt = boost::none;
+  }
+}
+#define DUNE_HAS_OPTIONAL 1
+#else
+#define DUNE_HAS_OPTIONAL 0
 #endif

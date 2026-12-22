@@ -39,26 +39,32 @@ if(COMMAND CMAKE_POLICY)
   endif()
 endif(COMMAND CMAKE_POLICY)
 
+##########################################################################
+#                         C and C++ Standards                            #
+##########################################################################
+
 set(CMAKE_C_STANDARD 99)
 
-#############################################################################
-# DUNE Legacy build
-#############################################################################
-if(NOT DEFINED DUNELEGACY)
-  set(DUNELEGACY FALSE)
-endif()
-message(STATUS "DUNELEGACY: ${DUNELEGACY}")
-if(DUNELEGACY)
-  message(STATUS "USING CMAKE_CXX_STANDARD 14")
-  set(CMAKE_CXX_STANDARD 14)
-  add_definitions(-DDUNE_LEGACY)
-else(DUNELEGACY)
-  message(STATUS "USING CMAKE_CXX_STANDARD 17")
-  # Required C++ Standard.
+if(NOT DEFINED CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
-  set(CMAKE_CXX_STANDARD_REQUIRED ON)
-  set(CMAKE_CXX_EXTENSIONS OFF)
-endif(DUNELEGACY)
+elseif(CMAKE_CXX_STANDARD EQUAL 98 OR CMAKE_CXX_STANDARD LESS 11)
+  message(FATAL_ERROR "C++${CMAKE_CXX_STANDARD} is not supported")
+endif()
+
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+message(STATUS "C standard:   C${CMAKE_C_STANDARD}")
+message(STATUS "C++ standard: C++${CMAKE_CXX_STANDARD}")
+
+# Force MSVC to use the correct __cplusplus macro value.
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
+endif()
+
+##########################################################################
+#                         Toolchain                                      #
+##########################################################################
 
 include(cmake/Toolchain.cmake)
 
@@ -119,7 +125,6 @@ dune_option(EXIV2 "Enable support for Exiv2")
 dune_option(NO_RTTI "Disable support for RTTI")
 dune_option(UEYE "Enable support for IDS uEye cameras")
 dune_option(H5CPP "Enable support for hdf5 format i/o using the h5cpp library")
-dune_option(DUNELEGACY "Disable compilation of C++17 features")
 dune_option(DCCL "Enable support for DCCL library")
 
 # Internationalization.

@@ -141,10 +141,11 @@ macro(dune_probe_cxx)
       set(DUNE_CXX_FLAGS "${DUNE_CXX_FLAGS} -Wno-psabi")
       # remove warning array-bounds #
       set(DUNE_CXX_FLAGS "${DUNE_CXX_FLAGS} -Wno-array-bounds")
-      # remove warning stringop-overflow #
-      if (NOT DUNELEGACY)
+
+      check_cxx_compiler_flag(-Wno-stringop-overflow has_wno_stringop_overflow)
+      if(has_wno_stringop_overflow)
         set(DUNE_CXX_FLAGS "${DUNE_CXX_FLAGS} -Wno-stringop-overflow")
-      endif(NOT DUNELEGACY)
+      endif(has_wno_stringop_overflow)
 
       set(DUNE_CXX_FLAGS_STRICT "-Wall -Wshadow -pedantic")
       set(DUNE_C_FLAGS_STRICT "-Wall -Wshadow -pedantic")

@@ -1,4 +1,6 @@
-if(DUNELEGACY)
+option(DUNE_USE_MODBUS "Enable Modbus support" ON)
+
+if (NOT DUNE_USE_MODBUS)
   return()
 endif()
 

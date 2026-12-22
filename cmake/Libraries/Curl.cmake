@@ -1,4 +1,6 @@
-if(DUNELEGACY)
+option(DUNE_USE_CURL "Enable Curl support" ON)
+
+if (NOT DUNE_USE_CURL)
   return()
 endif()
 
