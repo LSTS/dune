@@ -28,6 +28,7 @@
 //***************************************************************************
 
 // ISO C++ 98 headers.
+#include <cctype>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -51,8 +52,10 @@
 #define STATUS_LINE_206 "HTTP/1.0 206 Partial Content\r\n"
 #define STATUS_LINE_403 "HTTP/1.0 403 Forbidden\r\n"
 #define STATUS_LINE_404 "HTTP/1.0 404 Not Found\r\n"
+#define STATUS_LINE_414 "HTTP/1.0 414 Request-URI Too Long\r\n"
 #define STATUS_LINE_416 "HTTP/1.0 416 Requested Range Not Satisfiable\r\n"
 #define STATUS_LINE_500 "HTTP/1.0 500 Internal Server Error\r\n"
+#define STATUS_LINE_501 "HTTP/1.0 501 Not Implemented\r\n"
 #define STATUS_LINE_503 "HTTP/1.0 503 Service Unavailable\r\n"
 
 namespace Transports
@@ -128,6 +131,13 @@ namespace Transports
     }
 
     void
+    RequestHandler::sendResponse414(TCPSocket* sock)
+    {
+      sendHeader(sock, STATUS_LINE_414, 20);
+      sock->write("Request-URI Too Long", 20);
+    }
+
+    void
     RequestHandler::sendResponse416(TCPSocket* sock)
     {
       sendHeader(sock, STATUS_LINE_416, 31);
@@ -139,6 +149,13 @@ namespace Transports
     {
       sendHeader(sock, STATUS_LINE_500, 21);
       sock->write("Internal Server Error", 21);
+    }
+
+    void
+    RequestHandler::sendResponse501(TCPSocket* sock)
+    {
+      sendHeader(sock, STATUS_LINE_501, 15);
+      sock->write("Not Implemented", 15);
     }
 
     void
@@ -290,9 +307,30 @@ namespace Transports
 
       Utils::TupleList headers(hdr, ":", "\r\n", true);
 
-      // Parse request line.
-      if (std::sscanf(hdr, "%s %s %*s", mtd, uri) == 2)
+      // Parse request line (field widths match the size of the buffers;
+      // mtd_end and uri_end are where the scans of the method and the URI
+      // stopped).
+      int mtd_end = 0;
+      int uri_end = 0;
+      if (std::sscanf(hdr, "%15s%n %511s%n %*s", mtd, &mtd_end, uri, &uri_end) == 2)
       {
+        // A method cut at the size of its buffer is not one we serve.
+        if (!std::isspace(static_cast<unsigned char>(hdr[mtd_end])))
+        {
+          delete[] hdr;
+          sendResponse501(sock);
+          return;
+        }
+
+        // A URI was cut only if the scan stopped before white space or the
+        // end of the header: a URI of exactly 511 characters is valid.
+        if (hdr[uri_end] != '\0' && !std::isspace(static_cast<unsigned char>(hdr[uri_end])))
+        {
+          delete[] hdr;
+          sendResponse414(sock);
+          return;
+        }
+
         std::string uri_dec = URL::decode(uri);
         const char* uri_clean = uri_dec.c_str();
 
